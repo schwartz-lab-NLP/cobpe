@@ -581,7 +581,7 @@ def _build_punct_transform_map(
                     "\"[": "punct_prefix_\"[",
                     "\u201C[": "punct_prefix_\u201c[",
                     "\u201D[": "punct_prefix_\u201d[",
-                    "('": "punct_prefix_('\"",
+                    "('": "punct_prefix_('",
                     "(\u2018": "punct_prefix_(\u2018",
                     "(\u2019": "punct_prefix_(\u2019",
                     "-(": "punct_prefix_-(",

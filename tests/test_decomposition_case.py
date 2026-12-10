@@ -33,3 +33,11 @@ def test_no_space_variants_of_a_whitespace_led_word():
     assert all(not surface.startswith(" ") for surface in get_variation_transformations("\tfor"))
     assert _canonical_space_cap_base(" \tFor", True) is None
     assert _canonical_space_cap_base("\tFor", True) == "\tfor"
+
+
+def test_paren_quote_prefix_value_names_its_own_marks():
+    from cobpe.decomposition.affixes import detect_prefix_punctuation
+    from cobpe.decomposition.constants import PREFIX_PUNCT_PAREN_SINGLE
+
+    assert PREFIX_PUNCT_PAREN_SINGLE == "punct_prefix_('"
+    assert detect_prefix_punctuation("('word") == (PREFIX_PUNCT_PAREN_SINGLE, "word")
