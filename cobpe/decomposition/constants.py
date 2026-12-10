@@ -49,7 +49,7 @@ PREFIX_PUNCT_SINGLE_PAREN = "punct_prefix_'("
 PREFIX_PUNCT_DOUBLE_PAREN = "punct_prefix_\"("
 PREFIX_PUNCT_SINGLE_SQUARE = "punct_prefix_'["
 PREFIX_PUNCT_DOUBLE_SQUARE = "punct_prefix_\"["
-PREFIX_PUNCT_PAREN_SINGLE = "punct_prefix_('\""  # "(' special case
+PREFIX_PUNCT_PAREN_SINGLE = "punct_prefix_('"
 PREFIX_PUNCT_HYPHEN_PAREN = "punct_prefix_-("
 PREFIX_PUNCT_HYPHEN_SQUARE = "punct_prefix_-["
 

@@ -10,10 +10,11 @@ impl CompositionalTokenizer {
         if start_idx >= raw_ids.len() {
             return None;
         }
+        // word continuity by the characters at the boundary (runtime.rs `boundary_char_is_word`)
         let start_inside_word = start_idx > 0
-            && self.token_meta_ref(raw_ids[start_idx]).has_word_char
+            && self.token_starts_with_word_char(raw_ids[start_idx])
             && !self.token_meta_ref(raw_ids[start_idx]).has_space_prefix
-            && self.token_meta_ref(raw_ids[start_idx - 1]).has_word_char;
+            && self.token_ends_with_word_char(raw_ids[start_idx - 1]);
         let mut node_idx = 0usize;
         let max_end = usize::min(start_idx + self.max_sequence_len, raw_ids.len());
         let mut best: Option<EntryValue> = None;
@@ -37,9 +38,9 @@ impl CompositionalTokenizer {
                 continue;
             }
             if span_end < raw_ids.len()
-                && self.token_meta_ref(raw_ids[end_idx]).has_word_char
+                && self.token_ends_with_word_char(raw_ids[end_idx])
                 && !self.token_meta_ref(raw_ids[span_end]).has_space_prefix
-                && self.token_meta_ref(raw_ids[span_end]).has_word_char
+                && self.token_starts_with_word_char(raw_ids[span_end])
                 && !allow_intra_word_cap_alias
             {
                 continue;

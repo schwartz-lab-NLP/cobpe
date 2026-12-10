@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+import itertools
 from typing import Any
 
 SPECIAL_TOKENS = [
@@ -304,8 +305,14 @@ def _build_bundle_args(base_tokenizer_path: str, args: argparse.Namespace) -> Si
     )
 
 
-def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str], base_len: int, position: str) -> list[list[int]]:
+def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str], base_len: int, position: str,
+                                  base_texts: list[str] | None = None) -> list[list[int]]:
     position = _normalize_multi_token_modifier_placement(position)
+    # The capital belongs to the first base with a letter, the one the runtime capitalizes; on row 0 it was lost when
+    # that base is punctuation ('"I' = '"' + 'i').
+    cap_row = 0
+    if base_texts is not None and "base_capitalization" in groups:
+        cap_row = next((i for i, t in enumerate(base_texts) if any(ch.isalpha() for ch in t)), 0)
     if base_len <= 1:
         return [list(combined_modifier)]
     empty = [0] * len(combined_modifier)
@@ -323,9 +330,11 @@ def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str
             first_modifier[idx] = value
         else:
             last_modifier[idx] = value
-    if base_len == 2:
-        return [first_modifier, last_modifier]
-    return [first_modifier] + [[0] * len(combined_modifier) for _ in range(base_len - 2)] + [last_modifier]
+    rows = [first_modifier] + [[0] * len(combined_modifier) for _ in range(base_len - 2)] + [last_modifier]
+    if cap_row:
+        cap_idx = groups.index("base_capitalization")
+        rows[cap_row][cap_idx], rows[0][cap_idx] = rows[0][cap_idx], 0
+    return rows
 
 
 def _default_indices_for_group(names: list[str]) -> list[int]:
@@ -357,6 +366,84 @@ def _build_group_value_names(bundle, groups: list[str]) -> tuple[dict[str, list[
     return group_value_names, default_indices
 
 
+def _variant_bases(entries: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """token id -> its one-token entry, for tokens that entry maps to a different single base (" m" = "m" + space)."""
+    return {
+        e["token_ids"][0]: e
+        for e in entries
+        if len(e["token_ids"]) == 1 and len(e["base_ids"]) == 1 and e["base_ids"][0] != e["token_ids"][0]
+    }
+
+
+def _resolve_variant_bases(
+    entries: list[dict[str, Any]],
+    *,
+    default_modifier: list[int],
+    group_sizes: list[int],
+    decode,
+    max_depth: int = 4,
+) -> dict[str, Any]:
+    """Every base of an entry is a base.
+
+    The capitalization stage can pair a token with a vocabulary token that is itself a variant: '(icons' was written
+    as base '(Icons' + remove-capital, while '(Icons' has its own entry, base 'Icons' + prefix '('. CoBPE modifiers then
+    sit on a token that is not a base. Such entries are rewritten in place: each variant base is replaced by its own
+    entry's base and the rows are merged group by group. Where both rows set a group to different values, every value
+    of that group is tried and the one whose decode reproduces the entry is kept. `decode(base_ids, rows)` decodes with
+    this metadata; an entry is rewritten only when its decode is unchanged, otherwise it is kept and counted. Tokens
+    whose own entry needs several bases are not variants: they stay bases.
+    """
+    variants = _variant_bases(entries)
+    stats: dict[str, Any] = {"entries_with_variant_base": 0, "resolved": 0, "unresolved": 0, "unresolved_examples": []}
+    for e in entries:
+        if not any(b in variants for b in e["base_ids"]):
+            continue
+        stats["entries_with_variant_base"] += 1
+        target = decode(e["base_ids"], e["modifier_rows"])
+        bases: list[int] = []
+        rows: list[list[int]] = []
+        conflict_slots: list[tuple[int, int]] = []
+        for base_id, row in zip(e["base_ids"], e["modifier_rows"]):
+            row = list(row)
+            for _ in range(max_depth):
+                inner = variants.get(base_id)
+                if inner is None:
+                    break
+                inner_row = inner["modifier_rows"][0]
+                merged = list(inner_row)
+                for g, v in enumerate(row):
+                    if v == default_modifier[g] or v == inner_row[g]:
+                        continue
+                    if inner_row[g] != default_modifier[g]:
+                        conflict_slots.append((len(bases), g))
+                    merged[g] = v
+                row = merged
+                base_id = inner["base_ids"][0]
+            bases.append(base_id)
+            rows.append(row)
+        slots = sorted(set(conflict_slots))
+        found = None
+        for values in itertools.product(*[range(group_sizes[g]) for _, g in slots]):
+            trial = [list(r) for r in rows]
+            for (k, g), v in zip(slots, values):
+                trial[k][g] = v
+            try:
+                ok = decode(bases, trial) == target
+            except Exception:  # noqa: BLE001 - a combination the decoder rejects is not a resolution
+                ok = False
+            if ok:
+                found = trial
+                break
+        if found is None:
+            stats["unresolved"] += 1
+            if len(stats["unresolved_examples"]) < 20:
+                stats["unresolved_examples"].append(e["surface"])
+            continue
+        e["base_ids"], e["modifier_rows"] = bases, found
+        stats["resolved"] += 1
+    return stats
+
+
 def _build_payload(bundle, *, multi_token_modifier_position: str) -> tuple[dict[str, Any], dict[str, Any]]:
     modifier_array = bundle.unified_modifier_array
     if modifier_array is None:
@@ -378,7 +465,13 @@ def _build_payload(bundle, *, multi_token_modifier_position: str) -> tuple[dict[
         modifier = [int(v) for v in entry.get("modifier", default_modifier)]
         if not token_ids or not base_ids:
             continue
-        modifier_rows = _spread_multi_token_modifiers(modifier, groups, len(base_ids), multi_token_modifier_position)
+        modifier_rows = _spread_multi_token_modifiers(
+            modifier,
+            groups,
+            len(base_ids),
+            multi_token_modifier_position,
+            base_texts=[_decode(bundle.tokenizer, [b]) for b in base_ids],
+        )
         surface = _decode(bundle.tokenizer, token_ids)
         entries.append(
             {
@@ -388,6 +481,30 @@ def _build_payload(bundle, *, multi_token_modifier_position: str) -> tuple[dict[
                 "surface": surface,
             }
         )
+
+    from nanochat.compositional import CompositionalSpec
+
+    spec = CompositionalSpec.from_dict(
+        {
+            "group_names": groups,
+            "group_value_names": group_value_names,
+            "num_modifier_groups": len(groups),
+            "modifier_group_sizes": group_sizes,
+            "default_modifier": default_modifier,
+            "entries": entries,
+        }
+    )
+    variant_base_stats = _resolve_variant_bases(
+        entries,
+        default_modifier=default_modifier,
+        group_sizes=group_sizes,
+        decode=lambda ids, rows: spec.reconstruct_surface(
+            list(ids), [list(r) for r in rows], lambda t: _decode(bundle.tokenizer, list(t))
+        ),
+    )
+
+    for entry in entries:
+        base_ids, modifier_rows, surface = entry["base_ids"], entry["modifier_rows"], entry["surface"]
         if len(base_ids) == 1 and len(modifier_rows) == 1:
             key = (int(base_ids[0]), tuple(int(v) for v in modifier_rows[0]))
             existing = inverse_entries.get(key)
@@ -418,6 +535,7 @@ def _build_payload(bundle, *, multi_token_modifier_position: str) -> tuple[dict[
         "num_entries": len(entries),
         "num_inverse_entries": len(inverse_entries),
         "inverse_collisions_skipped": collisions,
+        "variant_bases": variant_base_stats,
         "modifier_group_sizes": group_sizes,
         "groups": groups,
         "group_value_names_present": {group: len(names) for group, names in group_value_names.items()},

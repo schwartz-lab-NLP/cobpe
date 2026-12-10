@@ -9,6 +9,7 @@ from transformers import AutoTokenizer
 from cobpe.tokenization.fingerprints import fingerprint_named_files
 
 from . import surface as _decomposition
+from .transforms import case_is_one_to_one
 from .prepositions import (
     DEFAULT_PREPOSITION_LIST,
     DEFAULT_PREPOSITION_PROFILE,
@@ -580,7 +581,7 @@ def _build_punct_transform_map(
                     "\"[": "punct_prefix_\"[",
                     "\u201C[": "punct_prefix_\u201c[",
                     "\u201D[": "punct_prefix_\u201d[",
-                    "('": "punct_prefix_('\"",
+                    "('": "punct_prefix_('",
                     "(\u2018": "punct_prefix_(\u2018",
                     "(\u2019": "punct_prefix_(\u2019",
                     "-(": "punct_prefix_-(",
@@ -859,6 +860,11 @@ def _add_single_char_capitalization_sequences_from_vocab(
     special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
     vocab_items = sorted(tokenizer.get_vocab().items(), key=lambda kv: kv[1])
     base_cap_group_idx = sequence_map.modifier_manager.group_to_idx.get("base_capitalization", -1)
+    # The space group is absolute (its default means "no space"), so a surface with a leading space
+    # (" A" -> " a" + capital) also needs with_space_prefix, or it decodes as "A".
+    with_space_rel_idx = None
+    if "space_prefix" in types_loss_indices_map and WITH_SPACE_PREFIX_TRANSFORM in transformation_names_to_int:
+        with_space_rel_idx = transformation_names_to_int[WITH_SPACE_PREFIX_TRANSFORM] - types_loss_indices_map["space_prefix"][0]
     added = 0
     skipped_existing = 0
     overwritten_existing = 0
@@ -880,6 +886,8 @@ def _add_single_char_capitalization_sequences_from_vocab(
         alpha_idx = alpha_positions[0]
         alpha_ch = surface[alpha_idx]
         if not alpha_ch.isupper():
+            continue
+        if not case_is_one_to_one(alpha_ch):  # 'İ' lowercases to 'i̇': not restorable by a capital
             continue
 
         lowered_chars = list(surface)
@@ -917,6 +925,8 @@ def _add_single_char_capitalization_sequences_from_vocab(
             "base_capitalization",
             add_cap_rel_idx,
         )
+        if with_space_rel_idx is not None and surface.startswith(" "):
+            sequence_map.modifier_manager.set_group_value(modifier, "space_prefix", with_space_rel_idx)
         sequence_map.add_sequence(variant_ids, base_ids, modifier)
         added += 1
 
@@ -1340,12 +1350,21 @@ def _canonical_space_cap_base(token_surface, decompose_caps):
     token_without_space = token_surface.lstrip(" ")
     if not token_without_space:
         return None
+    # A space before other whitespace (" \tFor") is not a space modifier: synthesis adds no space before
+    # whitespace, so the token stays a literal.
+    if token_without_space != token_surface and token_without_space[:1].isspace():
+        return None
 
     if not decompose_caps:
         return token_without_space
 
     alphabetic_chars = [c for c in token_without_space if c.isalpha()]
-    if alphabetic_chars and all(c.isupper() for c in alphabetic_chars):
+    # As in transforms.get_variation_transformations: only a word of two or more capitals is a literal all-caps base
+    # (one capital, '"I', is a capitalized '"i'), and a word whose case change is not one-to-one ('İ', 'ß') keeps its
+    # literal case.
+    if not all(case_is_one_to_one(c) for c in alphabetic_chars):
+        return token_without_space
+    if len(alphabetic_chars) > 1 and all(c.isupper() for c in alphabetic_chars):
         return token_without_space
     return token_without_space.lower()
 

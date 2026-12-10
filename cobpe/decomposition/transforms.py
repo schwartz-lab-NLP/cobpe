@@ -4,6 +4,30 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+
+def case_is_one_to_one(ch: str) -> bool:
+    """True if uppercasing and lowercasing the letter are each one character and undo each other ('ß'.upper() == 'SS'
+    and 'İ'.lower() == 'i̇' are not), so a capitalization modifier can restore it."""
+    lo, up = ch.lower(), ch.upper()
+    return len(lo) == 1 and len(up) == 1 and lo.upper() == up and up.lower() == lo
+
+
+def first_alpha_index(text: str):
+    """Index of the first letter, the one the runtime capitalizes, or None."""
+    for idx, ch in enumerate(text):
+        if ch.isalpha():
+            return idx
+    return None
+
+
+def set_first_alpha_case(text: str, upper: bool) -> str:
+    """The runtime's rule: upper- or lowercase the first letter of the text."""
+    idx = first_alpha_index(text)
+    if idx is None:
+        return text
+    ch = text[idx].upper() if upper else text[idx].lower()
+    return text[:idx] + ch + text[idx + 1:]
+
 from .constants import *  # noqa: F401,F403
 from .affixes import strip_all_affixes
 from .prepositions import DEFAULT_PREPOSITION_LIST, normalize_preposition_list
@@ -119,11 +143,17 @@ def get_variation_transformations(word, base_form=None, transforms=None, space_p
     def _cap_state(text):
         if not text:
             return "none"
+        # A word whose case cannot round-trip through a capitalization modifier keeps its literal case (the
+        # "all_caps_literal" path: no capitalization variants).
+        if not all(case_is_one_to_one(c) for c in text if c.isalpha()):
+            return "all_caps_literal"
         if _is_multi_letter_all_caps(text):
             # When all-caps transform is disabled, preserve literal all-caps words
             # and do not remap them to lowercase/no-cap variants.
             return "all_caps" if include_all_caps_capitalization else "all_caps_literal"
-        if text[0].isupper():
+        # The first letter, as the runtime capitalizes it ('"I' is capitalized; text[0] is '"').
+        idx = first_alpha_index(text)
+        if idx is not None and text[idx].isupper():
             return "first_cap"
         return "none"
 
@@ -133,7 +163,9 @@ def get_variation_transformations(word, base_form=None, transforms=None, space_p
         if state == "all_caps_literal":
             return text
         if state == "first_cap":
-            return text.capitalize()
+            # Uppercase the first letter, as the runtime does; str.capitalize() uppercased character 0 and
+            # lowercased the rest ('"i' -> '"i', 'ße' -> 'Sse').
+            return set_first_alpha_case(text.lower(), True)
         return text.lower()
 
     def _relative_space_transform(base_has_space, var_has_space):
@@ -203,7 +235,9 @@ def get_variation_transformations(word, base_form=None, transforms=None, space_p
 
     # Generate additional space/capitalization variants.
     space_options = {has_space_prefix}
-    if decompose_spaces:
+    # A word that starts with other whitespace ("\tfor") takes no space modifier: synthesis adds no space before
+    # whitespace, so " \tfor" = "\tfor" + space would decode as "\tfor".
+    if decompose_spaces and not word_without_prefix[:1].isspace():
         space_options.add(not has_space_prefix)
     cap_options = {current_cap_state}
     if decompose_capitalization:

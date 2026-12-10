@@ -165,7 +165,7 @@ impl CompositionalTokenizer {
     }
 
     fn process_ids(&self, raw_ids: Vec<u32>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (output_ids, modifier_rows) = self.process_ids_impl(&raw_ids);
+        let (output_ids, modifier_rows) = self.process_ids_api(&raw_ids);
         self.build_result_object(py, output_ids, modifier_rows)
     }
 
@@ -174,9 +174,15 @@ impl CompositionalTokenizer {
         raw_ids_batch: Vec<Vec<u32>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyAny>> {
+        // Rayon-parallel, as process_text_batch.
         let out = PyList::empty(py);
-        for raw_ids in raw_ids_batch {
-            let (output_ids, modifier_rows) = self.process_ids_impl(&raw_ids);
+        let processed: Vec<(Vec<u32>, Vec<Vec<u16>>)> = py.detach(|| {
+            raw_ids_batch
+                .par_iter()
+                .map(|raw_ids| self.process_ids_api(raw_ids))
+                .collect()
+        });
+        for (output_ids, modifier_rows) in processed {
             out.append(self.build_result_object(py, output_ids, modifier_rows)?)?;
         }
         Ok(out.unbind().into_any())
@@ -184,7 +190,7 @@ impl CompositionalTokenizer {
 
     fn process_text(&self, text: String, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let raw_ids = self.encode_text_impl(text.as_str())?;
-        let (output_ids, modifier_rows) = self.process_ids_impl(&raw_ids);
+        let (output_ids, modifier_rows) = self.process_ids_api(&raw_ids);
         self.build_result_object(py, output_ids, modifier_rows)
     }
 
@@ -201,7 +207,7 @@ impl CompositionalTokenizer {
         let processed: Vec<(Vec<u32>, Vec<Vec<u16>>)> = py.detach(|| {
             raw_ids_batch
                 .par_iter()
-                .map(|raw_ids| self.process_ids_impl(raw_ids))
+                .map(|raw_ids| self.process_ids_api(raw_ids))
                 .collect()
         });
         for (output_ids, modifier_rows) in processed {
@@ -215,7 +221,7 @@ impl CompositionalTokenizer {
         token_ids: Vec<u32>,
         modifier_rows: Vec<Vec<u16>>,
     ) -> PyResult<String> {
-        self.reconstruct_surface_impl(&token_ids, &modifier_rows)
+        self.reconstruct_surface_api(&token_ids, &modifier_rows)
     }
 
     fn utf8_len_with_modifiers_batch(
@@ -242,13 +248,13 @@ impl CompositionalTokenizer {
             if self.token_meta_ref(token_id).is_byte_fallback {
                 if let (Some(token_bytes), Some(delta)) = (
                     self.base_bpe_token_bytes(token_id),
-                    self.modifier_utf8_delta(&modifier_row),
+                    self.modifier_utf8_delta(&self.uniform_space_in(&[token_id], &[modifier_row.clone()])[0]),
                 ) {
                     out.push((token_bytes.len() + delta) as u32);
                     continue;
                 }
             }
-            let surface = self.reconstruct_surface_impl(&[token_id], &[modifier_row])?;
+            let surface = self.reconstruct_surface_api(&[token_id], &[modifier_row])?;
             out.push(surface.len() as u32);
         }
         Ok(out)
@@ -274,8 +280,8 @@ impl CompositionalTokenizer {
             .iter()
             .map(|token_id| self.token_debug_value(*token_id))
             .collect();
-        let (output_ids, modifier_rows) = self.process_ids_impl(&raw_ids);
-        let roundtrip_text = self.reconstruct_surface_impl(&output_ids, &modifier_rows)?;
+        let (output_ids, modifier_rows) = self.process_ids_api(&raw_ids);
+        let roundtrip_text = self.reconstruct_surface_api(&output_ids, &modifier_rows)?;
         Ok(json!({
             "text": text,
             "raw_ids": raw_ids,
