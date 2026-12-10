@@ -27,3 +27,9 @@ def test_canonical_base_of_single_capital_is_lowercase():
     assert _canonical_space_cap_base(' "I', True) == '"i'
     assert _canonical_space_cap_base(" ABC", True) == "ABC"
     assert _canonical_space_cap_base(" İ", True) == "İ"
+
+
+def test_no_space_variants_of_a_whitespace_led_word():
+    assert all(not surface.startswith(" ") for surface in get_variation_transformations("\tfor"))
+    assert _canonical_space_cap_base(" \tFor", True) is None
+    assert _canonical_space_cap_base("\tFor", True) == "\tfor"

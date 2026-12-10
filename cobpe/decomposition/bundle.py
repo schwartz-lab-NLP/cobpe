@@ -1350,6 +1350,10 @@ def _canonical_space_cap_base(token_surface, decompose_caps):
     token_without_space = token_surface.lstrip(" ")
     if not token_without_space:
         return None
+    # A space before other whitespace (" \tFor") is not a space modifier: synthesis adds no space before
+    # whitespace, so the token stays a literal.
+    if token_without_space != token_surface and token_without_space[:1].isspace():
+        return None
 
     if not decompose_caps:
         return token_without_space

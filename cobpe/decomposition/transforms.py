@@ -235,7 +235,9 @@ def get_variation_transformations(word, base_form=None, transforms=None, space_p
 
     # Generate additional space/capitalization variants.
     space_options = {has_space_prefix}
-    if decompose_spaces:
+    # A word that starts with other whitespace ("\tfor") takes no space modifier: synthesis adds no space before
+    # whitespace, so " \tfor" = "\tfor" + space would decode as "\tfor".
+    if decompose_spaces and not word_without_prefix[:1].isspace():
         space_options.add(not has_space_prefix)
     cap_options = {current_cap_state}
     if decompose_capitalization:
