@@ -304,8 +304,14 @@ def _build_bundle_args(base_tokenizer_path: str, args: argparse.Namespace) -> Si
     )
 
 
-def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str], base_len: int, position: str) -> list[list[int]]:
+def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str], base_len: int, position: str,
+                                  base_texts: list[str] | None = None) -> list[list[int]]:
     position = _normalize_multi_token_modifier_placement(position)
+    # The capital belongs to the first base with a letter, the one the runtime capitalizes; on row 0 it was lost when
+    # that base is punctuation ('"I' = '"' + 'i').
+    cap_row = 0
+    if base_texts is not None and "base_capitalization" in groups:
+        cap_row = next((i for i, t in enumerate(base_texts) if any(ch.isalpha() for ch in t)), 0)
     if base_len <= 1:
         return [list(combined_modifier)]
     empty = [0] * len(combined_modifier)
@@ -323,9 +329,11 @@ def _spread_multi_token_modifiers(combined_modifier: list[int], groups: list[str
             first_modifier[idx] = value
         else:
             last_modifier[idx] = value
-    if base_len == 2:
-        return [first_modifier, last_modifier]
-    return [first_modifier] + [[0] * len(combined_modifier) for _ in range(base_len - 2)] + [last_modifier]
+    rows = [first_modifier] + [[0] * len(combined_modifier) for _ in range(base_len - 2)] + [last_modifier]
+    if cap_row:
+        cap_idx = groups.index("base_capitalization")
+        rows[cap_row][cap_idx], rows[0][cap_idx] = rows[0][cap_idx], 0
+    return rows
 
 
 def _default_indices_for_group(names: list[str]) -> list[int]:
@@ -378,7 +386,13 @@ def _build_payload(bundle, *, multi_token_modifier_position: str) -> tuple[dict[
         modifier = [int(v) for v in entry.get("modifier", default_modifier)]
         if not token_ids or not base_ids:
             continue
-        modifier_rows = _spread_multi_token_modifiers(modifier, groups, len(base_ids), multi_token_modifier_position)
+        modifier_rows = _spread_multi_token_modifiers(
+            modifier,
+            groups,
+            len(base_ids),
+            multi_token_modifier_position,
+            base_texts=[_decode(bundle.tokenizer, [b]) for b in base_ids],
+        )
         surface = _decode(bundle.tokenizer, token_ids)
         entries.append(
             {
