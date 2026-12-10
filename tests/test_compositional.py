@@ -1816,3 +1816,30 @@ def test_compositional_python_path_word_boundary_follows_boundary_characters():
     token_ids, modifier_rows = tokenizer.encode_with_modifiers("well-known")
     assert token_ids == [1, 13] and modifier_rows[1] == [0, 0, 2]
     _assert_roundtrip(tokenizer, "well-known")
+
+
+def test_compositional_python_path_function_word_on_its_own_is_the_plain_word():
+    # " to" is a preposition marker (its own base, read as a group for the next word); with no word after it, it is
+    # emitted as the plain word "to" with a space.
+    entry = {"token_ids": [2], "base_ids": [2], "modifier": [0, 1], "surface": " to"}
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"go to.": [1, 2, 3], "to": [12]}, {1: "go", 2: " to", 3: ".", 12: "to"}),
+        _space_spec(extra_groups={"prepositions": ["no_preposition", "prep_to"]}, entries=[entry]),
+    )
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers("go to.")
+    assert token_ids == [1, 12, 3] and modifier_rows[1] == [1, 0]
+    _assert_roundtrip(tokenizer, "go to.")
+
+
+def test_compositional_python_path_space_prefix_means_the_same_for_space_led_bases():
+    # "saw" alone is two tokens, so its base is " saw": "saw" is the base with no space modifier, " saw" the base
+    # with a space, as for a base without a space.
+    entry = {"token_ids": [5, 6], "base_ids": [2], "modifier": [2], "surface": "saw"}
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"saw": [5, 6], " saw": [2]}, {2: " saw", 5: "s", 6: "aw"}),
+        _space_spec(entries=[entry], space_values=("no_space_prefix", "with_space_prefix", "remove_space_prefix")),
+    )
+    assert tokenizer.encode_with_modifiers("saw") == ([2], [[0]])
+    assert tokenizer.encode_with_modifiers(" saw") == ([2], [[1]])
+    _assert_roundtrip(tokenizer, "saw")
+    _assert_roundtrip(tokenizer, " saw")

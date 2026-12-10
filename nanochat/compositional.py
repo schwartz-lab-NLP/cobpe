@@ -947,8 +947,10 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         group by group. A conflict keeps the token, and so does any change to its decode (as runtime.rs)."""
         node = self.spec._root.children.get(int(token_id))
         entry = node.entry if node is not None else None
-        if entry is None or len(entry.token_ids) != 1 or len(entry.base_ids) != 1 or int(entry.base_ids[0]) == int(token_id):
+        if entry is None or len(entry.token_ids) != 1 or len(entry.base_ids) != 1:
             return token_id, row
+        if int(entry.base_ids[0]) == int(token_id):
+            return self._canonical_marker(int(token_id), [int(v) for v in entry.modifier_rows[0]], row)
         default = self.spec.default_modifier
         entry_row = [int(v) for v in entry.modifier_rows[0]]
         merged = list(entry_row)
@@ -963,6 +965,85 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         if before == after:
             return int(entry.base_ids[0]), merged
         return token_id, row
+
+    _NONLEXICAL_GROUPS = ("determiners", "pronouns", "prepositions", "postpositions", "article_capitalization",
+                          "prep_capitalization")
+
+    def _canonical_marker(self, token_id: int, entry_row: list[int], row: list[int]) -> tuple[int, list[int]]:
+        """As runtime.rs `canonical_marker`: a function-word marker (" a" = " a" + det_a: its base is itself, read as a
+        group for the next word) emitted on its own ("go to.", "and the.") is emitted as the plain word, its text
+        without the leading space as one token, with the space in `space_prefix`, when the decode is unchanged."""
+        default = self.spec.default_modifier
+        strip = {self.spec.group_to_idx.get(name) for name in self._NONLEXICAL_GROUPS} - {None}
+        changed = [g for g, v in enumerate(entry_row) if v != default[g]]
+        space_idx = self.spec.group_to_idx.get("space_prefix")
+        if not changed or not set(changed) <= strip or space_idx is None:
+            return token_id, row
+        if not self._token_has_space_prefix_id(token_id) or self._token_is_byte_fallback_id(token_id):
+            return token_id, row
+        text = self._token_text(token_id)
+        plain = [int(v) for v in self.base_tokenizer.encode(text[1:])] if text.startswith(" ") else []
+        if len(plain) != 1 or plain[0] == token_id:
+            return token_id, row
+        new_row = list(row)
+        new_row[space_idx] = 1
+        before = self._decode_with_modifiers_python([token_id], [list(row)])
+        after = self._decode_with_modifiers_python([plain[0]], [new_row])
+        if before == after:
+            return plain[0], new_row
+        return token_id, row
+
+    # As runtime.rs `uniform_space_out` / `uniform_space_in`: one meaning of `space_prefix` for every base. Outside the
+    # runtime the group says only whether the position's text starts with a space; on a space-led base (" saw", when
+    # "saw" alone is not one token) whose own space starts the text, the encoder writes "with" for its default and the
+    # default for "remove", and the decoder reads them back. Inside, everything stays as it was.
+    def _space_codes(self):
+        idx = self.spec.group_to_idx.get("space_prefix")
+        values = list(self.spec.group_value_names.get("space_prefix", [])) if idx is not None else []
+        if idx is None or "with_space_prefix" not in values or "remove_space_prefix" not in values:
+            return None
+        return idx, int(self.spec.default_modifier[idx]), values.index("with_space_prefix"), values.index("remove_space_prefix")
+
+    def _space_led_base(self, token_id: int, row, idx: int) -> bool:
+        if not self._token_has_space_prefix_id(int(token_id)) or self._token_is_whitespace_only_id(int(token_id)):
+            return False
+        probe = [int(v) for v in row]
+        probe[idx] = int(self.spec.default_modifier[idx])
+        return self._decode_with_modifiers_python([int(token_id)], [probe]).startswith(" ")
+
+    def _uniform_space_out(self, ids, rows):
+        codes = self._space_codes()
+        rows = [[int(v) for v in row] for row in rows]
+        if codes is None:
+            return rows
+        idx, default, with_, remove = codes
+        for token_id, row in zip(ids, rows):
+            if idx >= len(row):
+                continue
+            if self._space_led_base(token_id, row, idx):
+                if row[idx] == default:
+                    row[idx] = with_
+                elif row[idx] == remove:
+                    row[idx] = default
+            elif row[idx] == remove:
+                # a "remove" that changes nothing (a capitalized space-led base already drops its space) is the default
+                probe = list(row)
+                probe[idx] = default
+                if (self._decode_with_modifiers_python([int(token_id)], [probe])
+                        == self._decode_with_modifiers_python([int(token_id)], [row])):
+                    row[idx] = default
+        return rows
+
+    def _uniform_space_in(self, ids, rows):
+        codes = self._space_codes()
+        rows = [[int(v) for v in row] for row in rows]
+        if codes is None:
+            return rows
+        idx, default, _with, remove = codes
+        for token_id, row in zip(ids, rows):
+            if idx < len(row) and row[idx] == default and self._space_led_base(token_id, row, idx):
+                row[idx] = remove
+        return rows
 
     def _find_longest_boundary_safe_match(
         self,
@@ -1904,7 +1985,7 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 if done:
                     break
             out_ids[k], out_mods[k] = token_id, row
-        return out_ids, out_mods
+        return out_ids, self._uniform_space_out(out_ids, out_mods)
 
     def _prepend_append_rows(
         self,
@@ -1959,6 +2040,7 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         row = [int(v) for v in modifier_row]
         if self._use_rust_backend:
             return self.rust_backend.decode_token_with_modifiers(int(token_id), row)
+        row = self._uniform_space_in([int(token_id)], [row])[0]
         return self.spec.surface_for_token(token_id, row, self.base_tokenizer.decode)
 
     def utf8_len_with_modifiers_batch(
@@ -1969,6 +2051,7 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         if self._use_rust_backend:
             return self.rust_backend.utf8_len_with_modifiers_batch(token_ids, modifier_rows)
         out = []
+        modifier_rows = self._uniform_space_in(token_ids, modifier_rows)
         for token_id, row in zip(token_ids, modifier_rows):
             token_bytes = self._token_bytes(int(token_id))
             if token_bytes is not None and self._token_is_byte_fallback_id(int(token_id)):
@@ -1983,4 +2066,4 @@ class CompositionalTokenizer(EncodedSequenceMixin):
     def decode_with_modifiers(self, token_ids: list[int], modifier_ids: list[list[int]]) -> str:
         if self._use_rust_backend:
             return self.rust_backend.decode_with_modifiers(token_ids, modifier_ids)
-        return self._decode_with_modifiers_python(token_ids, modifier_ids)
+        return self._decode_with_modifiers_python(token_ids, self._uniform_space_in(token_ids, modifier_ids))

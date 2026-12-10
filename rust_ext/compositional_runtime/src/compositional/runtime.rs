@@ -92,8 +92,11 @@ impl CompositionalTokenizer {
         let Some(entry) = self.trie_nodes[child].value.as_ref() else {
             return (token_id, row);
         };
-        if entry.consumed_len != 1 || entry.base_ids.len() != 1 || entry.base_ids[0] == token_id {
+        if entry.consumed_len != 1 || entry.base_ids.len() != 1 {
             return (token_id, row);
+        }
+        if entry.base_ids[0] == token_id {
+            return self.canonical_marker(token_id, &entry.modifier_rows[0], row);
         }
         let entry_row = &entry.modifier_rows[0];
         let mut merged = entry_row.clone();
@@ -113,6 +116,111 @@ impl CompositionalTokenizer {
         } else {
             (token_id, row)
         }
+    }
+
+    // A function-word marker (" a" = " a" + det_a, " to" = " to" + prep_to: its base is itself, read as a group for the
+    // next word) emitted on its own, where no word follows to take it ("go to.", "and the."), is emitted as the plain
+    // word: the token's text without its leading space, as one token, with the space in `space_prefix`. Only when the
+    // decode is unchanged.
+    fn canonical_marker(&self, token_id: u32, entry_row: &[u16], row: Vec<u16>) -> (u32, Vec<u16>) {
+        let is_marker = entry_row.iter().enumerate().any(|(g, v)| *v != self.default_modifier[g])
+            && entry_row.iter().enumerate().all(|(g, v)| {
+                *v == self.default_modifier[g]
+                    || STRIP_NONLEXICAL_GROUPS.iter().any(|name| self.group_idx(name) == Some(g))
+            });
+        let meta = self.token_meta_ref(token_id);
+        let Some(space_idx) = self.group_idx("space_prefix") else {
+            return (token_id, row);
+        };
+        if !is_marker || !meta.has_space_prefix || meta.is_byte_fallback {
+            return (token_id, row);
+        }
+        let Some(plain) = meta.token_text.strip_prefix(' ').and_then(|t| self.encode_segment(t)) else {
+            return (token_id, row);
+        };
+        if plain.len() != 1 || plain[0] == token_id {
+            return (token_id, row);
+        }
+        let mut new_row = row.clone();
+        new_row[space_idx] = 1;
+        let before = self.reconstruct_surface_impl(&[token_id], &[row.clone()]).ok();
+        let after = self.reconstruct_surface_impl(&plain, &[new_row.clone()]).ok();
+        if before.is_some() && before == after {
+            (plain[0], new_row)
+        } else {
+            (token_id, row)
+        }
+    }
+
+    // One meaning of `space_prefix` for every base. A base that is a space-led token (" saw", when "saw" alone is not
+    // one token) decodes with its space by default and needs "remove_space_prefix" to drop it, while a plain base
+    // ("went") decodes without one by default. Outside the runtime the group says only whether the position's text
+    // starts with a space: on a space-led base whose own space starts the text, the encoder writes "with" for its
+    // default and the default for "remove", and the decoder reads them back. Inside, everything stays as it was.
+    fn space_codes(&self) -> Option<(usize, u16, u16, u16)> {
+        let idx = self.group_idx("space_prefix")?;
+        let values = self.group_value_names.get("space_prefix")?;
+        let with = values.iter().position(|v| v == "with_space_prefix")? as u16;
+        let remove = values.iter().position(|v| v == "remove_space_prefix")? as u16;
+        Some((idx, self.default_modifier[idx], with, remove))
+    }
+
+    // the base's own space starts the text when the group has its default value (not so after a function word or a
+    // prefix mark: "the userName", "/interpolate", where the group already says whether the text starts with a space)
+    fn space_led_base(&self, token_id: u32, row: &[u16], idx: usize) -> bool {
+        let meta = self.token_meta_ref(token_id);
+        if !meta.has_space_prefix || meta.is_whitespace_only {
+            return false;
+        }
+        let mut probe = row.to_vec();
+        probe[idx] = self.default_modifier[idx];
+        matches!(self.reconstruct_surface_impl(&[token_id], &[probe]), Ok(s) if s.starts_with(' '))
+    }
+
+    pub(super) fn uniform_space_out(&self, ids: &[u32], rows: &mut [Vec<u16>]) {
+        let Some((idx, default, with, remove)) = self.space_codes() else { return };
+        for (id, row) in ids.iter().zip(rows.iter_mut()) {
+            if idx >= row.len() {
+                continue;
+            }
+            if self.space_led_base(*id, row, idx) {
+                if row[idx] == default {
+                    row[idx] = with;
+                } else if row[idx] == remove {
+                    row[idx] = default;
+                }
+            } else if row[idx] == remove {
+                // a "remove" that changes nothing (a capitalized space-led base already drops its space) is the default
+                let mut probe = row.clone();
+                probe[idx] = default;
+                if self.reconstruct_surface_impl(&[*id], &[probe.clone()]).ok() == self.reconstruct_surface_impl(&[*id], &[row.clone()]).ok() {
+                    row[idx] = default;
+                }
+            }
+        }
+    }
+
+    pub(super) fn uniform_space_in(&self, ids: &[u32], rows: &[Vec<u16>]) -> Vec<Vec<u16>> {
+        let mut rows = rows.to_vec();
+        let Some((idx, default, _with, remove)) = self.space_codes() else { return rows };
+        for (id, row) in ids.iter().zip(rows.iter_mut()) {
+            if idx < row.len() && row[idx] == default && self.space_led_base(*id, row, idx) {
+                row[idx] = remove;
+            }
+        }
+        rows
+    }
+
+    // the encoder and decoder as Python sees them (`uniform_space_out` / `uniform_space_in` around the core)
+    pub(super) fn process_ids_api(&self, raw_ids: &[u32]) -> (Vec<u32>, Vec<Vec<u16>>) {
+        let (ids, mut rows) = self.process_ids_impl(raw_ids);
+        self.uniform_space_out(&ids, &mut rows);
+        (ids, rows)
+    }
+
+    pub(super) fn reconstruct_surface_api(&self, token_ids: &[u32], modifier_rows: &[Vec<u16>]) -> PyResult<String> {
+        let rows = self.uniform_space_in(token_ids, modifier_rows);
+        self.reconstruct_surface_impl(token_ids, &rows)
     }
 
     pub(super) fn token_meta_ref(&self, token_id: u32) -> &TokenMeta {
