@@ -174,9 +174,15 @@ impl CompositionalTokenizer {
         raw_ids_batch: Vec<Vec<u32>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyAny>> {
+        // Rayon-parallel, as process_text_batch.
         let out = PyList::empty(py);
-        for raw_ids in raw_ids_batch {
-            let (output_ids, modifier_rows) = self.process_ids_impl(&raw_ids);
+        let processed: Vec<(Vec<u32>, Vec<Vec<u16>>)> = py.detach(|| {
+            raw_ids_batch
+                .par_iter()
+                .map(|raw_ids| self.process_ids_impl(raw_ids))
+                .collect()
+        });
+        for (output_ids, modifier_rows) in processed {
             out.append(self.build_result_object(py, output_ids, modifier_rows)?)?;
         }
         Ok(out.unbind().into_any())

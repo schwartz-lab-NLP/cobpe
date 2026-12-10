@@ -263,14 +263,60 @@ impl CompositionalTokenizer {
         cleaned
     }
 
+    // An entry over a punctuation-only base ("('{}" = "{" + "('" + "}") whose punctuation groups the strip below
+    // would drop (its synthesis does not give back the raw surface) is not used; the raw tokens are kept instead, so
+    // the surface is not lost.
+    pub(super) fn nonlexical_entry_loses_punctuation(
+        &self,
+        modifier_values: &[u16],
+        base_ids: &[u32],
+        raw_ids: &[u32],
+        start_idx: usize,
+        consumed_len: usize,
+    ) -> bool {
+        let cleaned = self.strip_nonlexical_surface_groups(
+            modifier_values,
+            base_ids,
+            raw_ids,
+            start_idx,
+            consumed_len,
+        );
+        if ["prefix_punctuation", "suffix_punctuation"].iter().any(|group_name| {
+            self.group_idx(group_name)
+                .map(|idx| cleaned[idx] != modifier_values[idx])
+                .unwrap_or(false)
+        }) {
+            return true;
+        }
+        // a one-base entry with punctuation groups must also give back the raw text (a suffix marker "'s" = "'s" +
+        // suffix "'s" that cannot attach would decode "'s's")
+        let has_punct = ["prefix_punctuation", "suffix_punctuation"].iter().any(|group_name| {
+            self.group_idx(group_name)
+                .map(|idx| modifier_values[idx] != self.default_modifier[idx])
+                .unwrap_or(false)
+        });
+        if base_ids.len() == 1 && has_punct {
+            let end_idx = usize::min(start_idx + consumed_len, raw_ids.len());
+            let raw_surface = self.decode_ids(&raw_ids[start_idx..end_idx]);
+            let synth = self.synthesize_surface(&self.decode_ids(base_ids), modifier_values);
+            if synth.trim_start_matches(' ') != raw_surface.trim_start_matches(' ') {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn raw_expr_has_leading_space(&self, raw_ids: &[u32], start_idx: usize) -> bool {
         if start_idx == 0 {
-            return false;
+            // A text that starts with a space-prefixed token keeps its space.
+            return self.token_meta_ref(raw_ids[0]).has_space_prefix;
         }
         let prev_token_id = raw_ids[start_idx - 1];
-        if self.token_meta_ref(prev_token_id).is_whitespace_only {
-            return false;
-        }
+        // A whitespace token before this one was emitted as a literal (a single " " taken over as a pending space
+        // goes through the pending path, not here), so the token keeps its own space prefix: "   " + " word" after
+        // an indent, " " + " word" after a double space. Returning false after any whitespace token lost that space
+        // on decode.
+        let _ = prev_token_id;
         self.token_meta_ref(raw_ids[start_idx]).has_space_prefix
     }
 
@@ -358,6 +404,10 @@ impl CompositionalTokenizer {
         };
         normalized[space_idx] = if expr_has_space {
             1
+        } else if modifier_values[space_idx] > 1 {
+            // Keep an entry's own "remove_space_prefix" (a space-prefixed base written without its space, e.g.
+            // "autom" + "atically" -> " automatically"); resetting it to the default decoded the base's space.
+            modifier_values[space_idx]
         } else {
             self.default_modifier[space_idx]
         };

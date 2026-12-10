@@ -303,6 +303,14 @@ fn is_base_cap_representable_surface(text: &str) -> bool {
     if alpha_chars.is_empty() {
         return true;
     }
+    // A letter whose case change is not one-to-one ('İ' lowercases to "i\u{307}") cannot be restored by a
+    // capitalization modifier.
+    if alpha_chars.iter().filter(|ch| !ch.is_lowercase()).any(|ch| {
+        let lower: String = ch.to_lowercase().collect();
+        lower.chars().count() != 1 || lower.to_uppercase() != ch.to_string()
+    }) {
+        return false;
+    }
     if alpha_chars.iter().all(|ch| ch.is_lowercase()) {
         return true;
     }

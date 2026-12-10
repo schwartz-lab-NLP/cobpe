@@ -1641,3 +1641,122 @@ def test_core_forward_model_adds_target_modifier_group_nlls():
     assert torch.allclose(losses[:, :-1], expected.expand_as(losses[:, :-1]))
     assert torch.isnan(losses[:, -1]).all()
     assert torch.equal(model.modifier_token_ids[-1], torch.roll(input_ids, shifts=-1, dims=1))
+
+
+# Round-trip regressions: space, capitalization and punctuation context.
+
+
+def _space_spec(extra_groups=None, entries=None, space_values=("no_space_prefix", "with_space_prefix")):
+    groups = {"space_prefix": list(space_values)}
+    groups.update(extra_groups or {})
+    return CompositionalSpec.from_dict(
+        {
+            "version": 1,
+            "num_modifier_groups": len(groups),
+            "group_names": list(groups),
+            "group_value_names": groups,
+            "default_modifier": [0] * len(groups),
+            "entries": list(entries or []),
+        }
+    )
+
+
+def _assert_roundtrip(tokenizer, text):
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers(text)
+    assert tokenizer.decode_with_modifiers(token_ids, modifier_rows) == text
+
+
+def test_compositional_python_path_keeps_space_prefix_after_whitespace_token():
+    # "   " + " def": the space-prefixed token after an indent keeps its own space.
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"    def": [1, 2]}, {1: "   ", 2: " def", 12: "def"}),
+        _space_spec(entries=[{"token_ids": [2], "base_ids": [12], "modifier": [1], "surface": " def"}]),
+    )
+    _assert_roundtrip(tokenizer, "    def")
+
+
+def test_compositional_python_path_keeps_space_prefix_at_text_start():
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({" hello": [1]}, {1: " hello", 11: "hello"}),
+        _space_spec(entries=[{"token_ids": [1], "base_ids": [11], "modifier": [1], "surface": " hello"}]),
+    )
+    _assert_roundtrip(tokenizer, " hello")
+
+
+def test_compositional_python_path_first_token_decides_detached_expression_space():
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer(
+            {"in the Software": [1, 2, 3]},
+            {1: "in", 2: " the", 3: " Software", 13: " software"},
+        ),
+        _space_spec(
+            extra_groups={
+                "base_capitalization": ["no_capitalization", "add_capitalization"],
+                "determiners": ["no_determiner", "det_the"],
+                "prepositions": ["no_preposition", "prep_in"],
+            },
+            entries=[{"token_ids": [3], "base_ids": [13], "modifier": [1, 1, 0, 0], "surface": " Software"}],
+        ),
+    )
+    _assert_roundtrip(tokenizer, "in the Software")
+
+
+def test_compositional_python_path_pending_preposition_space_after_newline():
+    # "from" + " django" at a line start: the space belongs to the detached expression, which has none.
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"x\nfrom django": [1, 2, 3, 4]}, {1: "x", 2: "\n", 3: "from", 4: " django"}),
+        _space_spec(extra_groups={"prepositions": ["no_preposition", "prep_from"]}),
+    )
+    _assert_roundtrip(tokenizer, "x\nfrom django")
+
+
+def test_compositional_python_path_space_prefixed_prefix_punctuation_passes_space():
+    # " (" + "b": the prefix punctuation's space goes to its host word.
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"a (b)": [1, 2, 3, 4]}, {1: "a", 2: " (", 3: "b", 4: ")"}),
+        _space_spec(
+            extra_groups={
+                "prefix_punctuation": ["no_prefix", "punct_prefix_("],
+                "suffix_punctuation": ["no_suffix", "punct_suffix_)"],
+            }
+        ),
+    )
+    _assert_roundtrip(tokenizer, "a (b)")
+
+
+class SpacedByteFragmentTokenizer(ByteFragmentTokenizer):
+    """Byte tokens plus one byte-level token with its own space, " \\xc2" (id 300)."""
+
+    def __init__(self):
+        super().__init__()
+        self._rank_to_bytes[300] = b" \xc2"
+        self.enc._mergeable_ranks[b" \xc2"] = 300
+
+    def encode(self, text, prepend=None, append=None, num_threads=8):
+        ids = super().encode(text, prepend=prepend, append=append, num_threads=num_threads)
+        out = []
+        for token_id in ids:
+            if out and out[-1] == 32 and token_id == 0xC2:
+                out[-1] = 300
+            else:
+                out.append(token_id)
+        return out
+
+
+def test_compositional_python_path_byte_component_keeps_own_space_with_suffix():
+    tokenizer = CompositionalTokenizer(
+        SpacedByteFragmentTokenizer(),
+        _space_spec(extra_groups={"suffix_punctuation": ["no_suffix", "punct_suffix_)"]}),
+    )
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers("a ¢)")
+    assert token_ids[1:3] == [300, 0xA2]
+    assert tokenizer.decode_with_modifiers(token_ids, modifier_rows) == "a ¢)"
+
+
+def test_compositional_capital_without_one_to_one_case_is_literal():
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({}, {}),
+        _space_spec(extra_groups={"base_capitalization": ["no_capitalization", "add_capitalization"]}),
+    )
+    assert not tokenizer._is_base_cap_representable_surface("İstanbul")  # 'İ'.lower() == 'i̇'
+    assert tokenizer._is_base_cap_representable_surface("Istanbul")

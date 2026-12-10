@@ -112,8 +112,11 @@ impl CompositionalTokenizer {
             };
 
         let mark_pending_detached_prefix =
-            |this: &Self, start_idx: usize, pending_leading_space_ref: &mut bool| {
-                if !*pending_leading_space_ref
+            |this: &Self, start_idx: usize, pending_leading_space_ref: &mut bool, expr_start: bool| {
+                // Only the expression's first token decides its leading space: "in the Software" took " the"'s
+                // space for the whole expression and decoded " in the Software"
+                if expr_start
+                    && !*pending_leading_space_ref
                     && this.raw_expr_has_leading_space(raw_ids, start_idx)
                 {
                     *pending_leading_space_ref = true;
@@ -189,6 +192,13 @@ impl CompositionalTokenizer {
                         pending_token_records.push((idx, token_id));
                     } else if !pending_leading_space
                         && self.token_can_host_expr_space(raw_ids, idx + 1)
+                        // " " + " word" (a double space, in tokenizers that split it this way) keeps the " " as a
+                        // literal, as does " " + "\tword"; the next token carries its own whitespace
+                        && !(idx + 1 < raw_ids.len()
+                            && (self.token_meta_ref(raw_ids[idx + 1]).has_space_prefix
+                                || self.token_meta_ref(raw_ids[idx + 1])
+                                    .token_text
+                                    .starts_with(char::is_whitespace)))
                     {
                         pending_leading_space = true;
                     } else {
@@ -197,6 +207,31 @@ impl CompositionalTokenizer {
                     idx += 1;
                     continue;
                 }
+                if !pending_groups.is_empty() || !pending_token_records.is_empty() {
+                    flush_pending_literal(
+                        self,
+                        &mut pending_leading_space,
+                        &mut pending_groups,
+                        &mut pending_token_records,
+                        &mut out_ids,
+                        &mut out_mods,
+                    );
+                }
+                emit_literal(self, idx, token_id, false, &mut out_ids, &mut out_mods);
+                idx += 1;
+                continue;
+            }
+
+            // A token that starts with whitespace other than one space ("\tName": some pre-tokenizers glue one
+            // leading non-letter to a word) stays a literal; the word transforms canonicalize with trim() and
+            // dropped the tab.
+            if meta
+                .token_text
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() && c != ' ')
+                .unwrap_or(false)
+            {
                 if !pending_groups.is_empty() || !pending_token_records.is_empty() {
                     flush_pending_literal(
                         self,
@@ -273,7 +308,12 @@ impl CompositionalTokenizer {
                             component_end - idx,
                             !pending_groups.is_empty(),
                         ) {
-                            mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                            mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                             if let Some(group_idx) = self.group_idx(&transform.group_name) {
                                 pending_groups.push(PendingGroup {
                                     group_idx,
@@ -294,8 +334,11 @@ impl CompositionalTokenizer {
                     } else {
                         self.empty_modifier()
                     };
+                // The space group also records the component's own space prefix (" \xc2" + "\xa2"), as for a
+                // literal token: a component with any modifier (a suffix: " \xc2" + "\xa2" + ")") is decoded by
+                // synthesis, where the space group decides the space.
                 if let Some(space_group_idx) = space_idx {
-                    if pending_leading_space {
+                    if pending_leading_space || self.raw_expr_has_leading_space(raw_ids, idx) {
                         first_modifier[space_group_idx] = 1;
                     }
                 }
@@ -421,6 +464,11 @@ impl CompositionalTokenizer {
                     && self.raw_position_has_word_char(raw_ids, next_idx)
                 {
                     if let Some(group_idx) = self.group_idx(&prefix_transform.group_name) {
+                        // A space-prefixed punctuation token (" (", " '": some pre-tokenizers glue the space to
+                        // punctuation) passes its space on to the host word
+                        if self.raw_expr_has_leading_space(raw_ids, idx) {
+                            pending_leading_space = true;
+                        }
                         pending_groups.push(PendingGroup {
                             group_idx,
                             rel_idx: prefix_transform.rel_idx as u16,
@@ -451,7 +499,12 @@ impl CompositionalTokenizer {
                         !pending_groups.is_empty(),
                     )
                 {
-                    mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                    mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                     if let Some(group_idx) = self.group_idx(&det_transform.group_name) {
                         pending_groups.push(PendingGroup {
                             group_idx,
@@ -483,7 +536,12 @@ impl CompositionalTokenizer {
                         !pending_groups.is_empty(),
                     )
                 {
-                    mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                    mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                     if let Some(group_idx) = self.group_idx(&pronoun_transform.group_name) {
                         pending_groups.push(PendingGroup {
                             group_idx,
@@ -505,7 +563,12 @@ impl CompositionalTokenizer {
                         !pending_groups.is_empty(),
                     )
                 {
-                    mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                    mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                     if let Some(group_idx) = self.group_idx(&prep_transform.group_name) {
                         pending_groups.push(PendingGroup {
                             group_idx,
@@ -577,7 +640,12 @@ impl CompositionalTokenizer {
                             })
                             .or_else(|| pronoun_map.and_then(|map| map.get(&lower_surface)))
                         {
-                            mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                            mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                             if let Some(group_idx) = self.group_idx(&transform.group_name) {
                                 pending_groups.push(PendingGroup {
                                     group_idx,
@@ -659,7 +727,12 @@ impl CompositionalTokenizer {
                             !pending_groups.is_empty(),
                         )
                     {
-                        mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                        mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                         if let Some(transform) = self
                             .runtime
                             .literal_maps
@@ -704,7 +777,12 @@ impl CompositionalTokenizer {
                             !pending_groups.is_empty(),
                         )
                     {
-                        mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                        mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                         if let Some(transform) = pronoun_map.and_then(|map| map.get(&base_surface))
                         {
                             if let Some(group_idx) = self.group_idx(&transform.group_name) {
@@ -738,7 +816,12 @@ impl CompositionalTokenizer {
                             !pending_groups.is_empty(),
                         )
                     {
-                        mark_pending_detached_prefix(self, idx, &mut pending_leading_space);
+                        mark_pending_detached_prefix(
+                            self,
+                            idx,
+                            &mut pending_leading_space,
+                            pending_groups.is_empty() && pending_token_records.is_empty(),
+                        );
                         if let Some(transform) = self
                             .runtime
                             .literal_maps
@@ -793,6 +876,12 @@ impl CompositionalTokenizer {
                     if self.entry_has_case_mismatch(
                         &found,
                         &combined_modifier,
+                        raw_ids,
+                        idx,
+                        found.consumed_len,
+                    ) || self.nonlexical_entry_loses_punctuation(
+                        &combined_modifier,
+                        &found.base_ids,
                         raw_ids,
                         idx,
                         found.consumed_len,

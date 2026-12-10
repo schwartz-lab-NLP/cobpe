@@ -843,6 +843,10 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         alpha_chars = [ch for ch in text if ch.isalpha()]
         if not alpha_chars:
             return True
+        # A letter whose case change is not one-to-one ("İ".lower() == "i̇") cannot be restored by a capitalization
+        # modifier.
+        if any(len(ch.lower()) != 1 or ch.lower().upper() != ch for ch in alpha_chars if not ch.islower()):
+            return False
         if all(ch.islower() for ch in alpha_chars):
             return True
         return bool(alpha_chars[0].isupper() and all(ch.islower() for ch in alpha_chars[1:]))
@@ -1153,6 +1157,40 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 cleaned[group_idx] = int(self.spec.default_modifier[group_idx])
         return cleaned
 
+    def _nonlexical_entry_loses_punctuation(
+        self,
+        modifier_values: list[int],
+        base_ids: Iterable[int],
+        raw_token_ids: list[int],
+        start_idx: int,
+        consumed_len: int,
+    ) -> bool:
+        """True if the entry cannot give back the raw text: its punctuation groups would be stripped (an entry over a
+        punctuation-only base, "('{}" = "{" + "('" + "}"), or a one-base entry with punctuation groups does not
+        synthesize the raw surface (a suffix marker "'s" = "'s" + suffix "'s" that cannot attach). The raw tokens are
+        kept instead."""
+        base_ids = [int(b) for b in base_ids]
+        punctuation_indices = [
+            idx
+            for idx in (
+                self.spec.group_to_idx.get(self._prefix_punct_group_name or "", -1),
+                self.spec.group_to_idx.get(self._suffix_punct_group_name or "", -1),
+            )
+            if 0 <= idx < len(modifier_values)
+        ]
+        cleaned = self._strip_nonlexical_surface_groups(
+            list(modifier_values), base_ids, raw_token_ids, start_idx, consumed_len
+        )
+        if any(cleaned[idx] != modifier_values[idx] for idx in punctuation_indices):
+            return True
+        has_punct = any(modifier_values[idx] != self.spec.default_modifier[idx] for idx in punctuation_indices)
+        if len(base_ids) == 1 and has_punct:
+            raw_surface = self.base_tokenizer.decode(raw_token_ids[start_idx:start_idx + consumed_len])
+            synthesized = self.spec._synthesize_surface(self.base_tokenizer.decode(base_ids), tuple(modifier_values))
+            if synthesized.lstrip(" ") != raw_surface.lstrip(" "):
+                return True
+        return False
+
     def _strip_nonlexical_surface_groups(
         self,
         modifier_values: list[int],
@@ -1201,10 +1239,11 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         start_idx: int,
         token_has_space_prefix: list[bool],
     ) -> bool:
-        if start_idx <= 0:
-            return False
-        prev_token_id = raw_token_ids[start_idx - 1]
-        if self._token_is_whitespace_only_id(prev_token_id):
+        # The token keeps its own space prefix at the start of the text and after a whitespace token emitted as a
+        # literal ("   " + " word" after an indent, " " + " word" after a double space); a single " " taken over as a
+        # pending space goes through the pending path, not here. Returning False after any whitespace token lost
+        # that space on decode.
+        if start_idx < 0 or start_idx >= len(raw_token_ids):
             return False
         return bool(token_has_space_prefix[start_idx])
 
@@ -1270,7 +1309,12 @@ class CompositionalTokenizer(EncodedSequenceMixin):
             if use_pending_space
             else self._raw_expr_has_leading_space(raw_token_ids, start_idx, token_has_space_prefix)
         )
-        normalized[self._space_group_idx] = 1 if expr_has_space else int(self.spec.default_modifier[self._space_group_idx])
+        if expr_has_space:
+            normalized[self._space_group_idx] = 1
+        elif int(modifier_values[self._space_group_idx]) <= 1:
+            # An entry's own "remove_space_prefix" (a space-prefixed base written without its space, "autom" +
+            # "atically" -> " automatically") is kept; resetting it to the default decoded the base's space.
+            normalized[self._space_group_idx] = int(self.spec.default_modifier[self._space_group_idx])
         return normalized
 
     def _apply_contextual_base_cap(
@@ -1390,6 +1434,10 @@ class CompositionalTokenizer(EncodedSequenceMixin):
             nonlocal pending_leading_space
             if pending_leading_space:
                 return
+            # Only the expression's first token decides its leading space: "in the Software" took " the"'s space for
+            # the whole expression and decoded " in the Software".
+            if pending_groups or pending_token_records:
+                return
             if self._raw_expr_has_leading_space(raw_ids, start_idx, token_has_space_prefix):
                 pending_leading_space = True
 
@@ -1404,7 +1452,10 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 if token_text == " ":
                     if pending_groups:
                         pending_token_records.append((i, token_id))
-                    elif self._token_can_host_expr_space(raw_ids, token_has_space_prefix, token_has_word_char, i + 1):
+                    elif self._token_can_host_expr_space(
+                        raw_ids, token_has_space_prefix, token_has_word_char, i + 1
+                    ) and not (i + 1 < len(raw_ids) and raw_texts[i + 1][:1].isspace()):
+                        # (" " + "\tword" keeps the " " as a literal: the next token carries its own whitespace)
                         pending_leading_space = True
                     else:
                         _emit_literal(i, token_id)
@@ -1416,12 +1467,26 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 i += 1
                 continue
 
+            # A token that starts with whitespace other than one space ("\tName": some pre-tokenizers glue one leading
+            # non-letter to a word) stays a literal; the word transforms canonicalize without it and dropped the tab.
+            if token_text[:1].isspace() and token_text[:1] != " ":
+                if pending_groups or pending_token_records:
+                    _flush_pending_literal()
+                _emit_literal(i, token_id)
+                i += 1
+                continue
+
             if token_is_byte_fallback[i]:
                 if pending_groups or pending_token_records:
                     first_modifier = self._combine_pending(self._empty_modifier(), pending_groups)
                 else:
                     first_modifier = self._empty_modifier()
-                if pending_leading_space and self._space_group_idx >= 0:
+                # The space group also records the component's own space prefix (" \xc2" + "\xa2"), as for a literal
+                # token: a component with any modifier (a suffix: " \xc2" + "\xa2" + ")") is decoded by synthesis,
+                # where the space group decides the space.
+                if self._space_group_idx >= 0 and (
+                    pending_leading_space or self._raw_expr_has_leading_space(raw_ids, i, token_has_space_prefix)
+                ):
                     first_modifier[self._space_group_idx] = 1
                 component_end = byte_component_end[i]
                 out_ids.extend(int(v) for v in raw_ids[i:component_end])
@@ -1439,7 +1504,11 @@ class CompositionalTokenizer(EncodedSequenceMixin):
             # would silently turn e.g. ``'S`` into the lower-case metadata
             # literal ``'s``.
             if self._suffix_punct_group_name and token_surface in self._suffix_punct_literals and out_mods:
-                if i == 0 or self._token_is_whitespace_only_id(raw_ids[i - 1]) or token_has_space_prefix[i]:
+                if (
+                    i == 0
+                    or self._token_is_whitespace_only_id(raw_ids[i - 1])
+                    or token_has_space_prefix[i]
+                ):
                     pass
                 elif self._modifier_has_active_group(out_mods[-1], self._suffix_punct_group_name):
                     pass
@@ -1458,6 +1527,10 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                     and token_has_word_char[next_idx]
                 ):
                     group_name, rel_idx = self._prefix_punct_literals[canonical_surface]
+                    # A space-prefixed punctuation token (" (", " '": some pre-tokenizers glue the space to
+                    # punctuation) passes its space on to the host word.
+                    if not pending_groups and self._raw_expr_has_leading_space(raw_ids, i, token_has_space_prefix):
+                        pending_leading_space = True
                     pending_groups.append((group_name, rel_idx))
                     pending_token_records.append((i, token_id))
                     i += 1
@@ -1597,6 +1670,12 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                         raw_token_ids=raw_ids,
                         start_idx=i,
                         consumed_len=len(entry.token_ids),
+                    ) or self._nonlexical_entry_loses_punctuation(
+                        combined_modifier,
+                        entry.base_ids,
+                        raw_ids,
+                        i,
+                        len(entry.token_ids),
                     ):
                         entry = None
                     if entry is None:
@@ -1729,12 +1808,14 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 start_idx=i,
                 consumed_len=1,
             )
+            # With pending groups (a detached "from" before " django") the expression's space was decided at its
+            # first token, as in the Rust runtime; the host word's own space prefix belongs to that expression.
             base_modifier = self._apply_contextual_space_prefix(
                 base_modifier,
                 raw_token_ids=raw_ids,
                 start_idx=i,
                 token_has_space_prefix=token_has_space_prefix,
-                use_pending_space=bool(pending_leading_space),
+                use_pending_space=bool(pending_groups or pending_leading_space),
                 pending_leading_space=pending_leading_space,
             )
             base_modifier = self._combine_pending(base_modifier, pending_groups)
