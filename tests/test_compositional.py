@@ -1760,3 +1760,59 @@ def test_compositional_capital_without_one_to_one_case_is_literal():
     )
     assert not tokenizer._is_base_cap_representable_surface("İstanbul")  # 'İ'.lower() == 'i̇'
     assert tokenizer._is_base_cap_representable_surface("Istanbul")
+
+
+def _cap_punct_spec(entries):
+    return _space_spec(
+        extra_groups={
+            "base_capitalization": ["no_capitalization", "add_capitalization"],
+            "prefix_punctuation": ["no_prefix_punct", "punct_prefix_.", "punct_prefix_-"],
+        },
+        entries=entries,
+    )
+
+
+def test_compositional_decode_keeps_capital_on_a_later_base():
+    # ".getP" = "get" + ".", "p" + capital: the merged row would capitalise "get".
+    entry = {"token_ids": [1], "base_ids": [11, 12], "modifier_rows": [[0, 0, 1], [0, 1, 0]], "surface": ".getP"}
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({".getP": [1]}, {1: ".getP", 11: "get", 12: "p"}), _cap_punct_spec([entry])
+    )
+    assert tokenizer.decode_with_modifiers([11, 12], [[0, 0, 1], [0, 1, 0]]) == ".getP"
+    _assert_roundtrip(tokenizer, ".getP")
+
+
+def test_compositional_python_path_all_caps_word_with_space_is_its_base():
+    entry = {"token_ids": [1], "base_ids": [11], "modifier": [1, 0, 0], "surface": " NASA"}
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"x NASA": [2, 1]}, {1: " NASA", 2: "x", 11: "NASA"}), _cap_punct_spec([entry])
+    )
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers("x NASA")
+    assert token_ids == [2, 11] and modifier_rows[1] == [1, 0, 0]
+    _assert_roundtrip(tokenizer, "x NASA")
+
+
+def test_compositional_python_path_emits_variant_tokens_as_their_base():
+    # "-J" = "-j" + capital, and "-j" = "j" + prefix "-": the output carries the base "j".
+    entries = [
+        {"token_ids": [1], "base_ids": [2], "modifier": [0, 1, 0], "surface": "-J"},
+        {"token_ids": [2], "base_ids": [12], "modifier": [0, 0, 2], "surface": "-j"},
+    ]
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"-J": [1]}, {1: "-J", 2: "-j", 12: "j"}), _cap_punct_spec(entries)
+    )
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers("-J")
+    assert token_ids == [12] and modifier_rows == [[0, 1, 2]]
+    _assert_roundtrip(tokenizer, "-J")
+
+
+def test_compositional_python_path_word_boundary_follows_boundary_characters():
+    # "well" + "-kn" + "own": "-kn" starts a new word, so the two-token entry for "-known" applies.
+    entry = {"token_ids": [2, 3], "base_ids": [13], "modifier": [0, 0, 2], "surface": "-known"}
+    tokenizer = CompositionalTokenizer(
+        SurfaceTokenizer({"well-known": [1, 2, 3]}, {1: "well", 2: "-kn", 3: "own", 13: "known"}),
+        _cap_punct_spec([entry]),
+    )
+    token_ids, modifier_rows = tokenizer.encode_with_modifiers("well-known")
+    assert token_ids == [1, 13] and modifier_rows[1] == [0, 0, 2]
+    _assert_roundtrip(tokenizer, "well-known")

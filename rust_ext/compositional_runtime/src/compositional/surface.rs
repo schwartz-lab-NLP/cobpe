@@ -461,6 +461,15 @@ impl CompositionalTokenizer {
         if raw_surface == base_surface {
             return false;
         }
+        // the same letters in the same case is no mismatch: " NASA" and its base "NASA" differ only by the space
+        // (all caps is not "representable" below, so such entries were rejected)
+        if raw_surface
+            .chars()
+            .filter(|ch| ch.is_alphabetic())
+            .eq(base_surface.chars().filter(|ch| ch.is_alphabetic()))
+        {
+            return false;
+        }
         let raw_letters: String = raw_surface
             .chars()
             .filter(|ch| ch.is_alphabetic())
@@ -495,6 +504,22 @@ impl CompositionalTokenizer {
         let synthesized_base = self.synthesize_surface(&base_surface, &combined);
         if *surface == synthesized_base {
             return surface.clone();
+        }
+        // The merged row puts a capital on the first letter of the joined bases, so an entry whose capital sits on a
+        // later base (".getP" = "get" + ".", "p" + capital) synthesizes as ".Getp", which the case-insensitive branch
+        // below returned. Each base with its own row gives the entry's surface.
+        if entry.base_ids.len() > 1
+            && !entry.base_ids.iter().any(|b| self.token_meta_ref(*b).is_byte_fallback)
+        {
+            let per_position: String = entry
+                .base_ids
+                .iter()
+                .zip(entry.modifier_rows.iter())
+                .map(|(b, row)| self.synthesize_surface(&self.decode_single(*b), row))
+                .collect();
+            if *surface == per_position {
+                return surface.clone();
+            }
         }
         if surface.to_lowercase() == synthesized_base.to_lowercase() {
             return synthesized_base;

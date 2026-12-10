@@ -1087,6 +1087,23 @@ impl CompositionalTokenizer {
                 &mut out_mods,
             );
         }
+        // every output token that is a variant of another base is emitted as that base (runtime.rs
+        // `canonical_single`), whichever branch produced it; a base can itself be a variant ("-J" = "-j" + capital,
+        // "-j" = "j" + "-"), so the chain is followed
+        for (out_id, out_row) in out_ids.iter_mut().zip(out_mods.iter_mut()) {
+            let (mut id, mut row) = (*out_id, std::mem::take(out_row));
+            for _ in 0..4 {
+                let (next_id, next_row) = self.canonical_single(id, row);
+                let done = next_id == id;
+                id = next_id;
+                row = next_row;
+                if done {
+                    break;
+                }
+            }
+            *out_id = id;
+            *out_row = row;
+        }
         (out_ids, out_mods)
     }
 }

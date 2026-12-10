@@ -425,6 +425,16 @@ class CompositionalSpec:
         synthesized_base = self._synthesize_surface(base_surface, combined)
         if entry.surface == synthesized_base:
             return entry.surface
+        # The merged row puts a capital on the first letter of the joined bases, so an entry whose capital sits on a
+        # later base (".getP" = "get" + ".", "p" + capital) synthesizes as ".Getp", which the case-insensitive branch
+        # below returned. Each base with its own row gives the entry's surface.
+        if len(entry.base_ids) > 1:
+            per_position = "".join(
+                self._synthesize_surface(decode_token([int(b)]), tuple(row))
+                for b, row in zip(entry.base_ids, entry.modifier_rows)
+            )
+            if entry.surface == per_position:
+                return entry.surface
         if entry.surface.casefold() == synthesized_base.casefold():
             return synthesized_base
         # Some hand-authored/legacy entries store the lexical surface before
@@ -918,6 +928,42 @@ class CompositionalTokenizer(EncodedSequenceMixin):
             return False
         return self._modifier_has_only_surface_groups(modifier)
 
+    @staticmethod
+    def _boundary_char_is_word(token_text: str, first: bool) -> bool:
+        """Whether a word continues across a token boundary is decided by the characters at the boundary ("-known",
+        ".com", "(foo" start a new word): an ASCII letter or digit, "_", or any non-ASCII non-whitespace character
+        (the Rust and Python Unicode tables differ on combining marks, so both runtimes use this rule)."""
+        text = token_text.lstrip(" \u0120\u2581")
+        ch = text[:1] if first else text[-1:]
+        if not ch:
+            return False
+        if ch < "\x80":
+            return ch.isalnum() or ch == "_"
+        return not ch.isspace()
+
+    def _canonical_single(self, token_id: int, row: list[int]) -> tuple[int, list[int]]:
+        """CoBPE modifiers belong on base tokens: an output token that is a surface variant of another base (its own
+        one-token entry maps it to a different single base: " m" = "m" + space) is emitted as that base, the rows merged
+        group by group. A conflict keeps the token, and so does any change to its decode (as runtime.rs)."""
+        node = self.spec._root.children.get(int(token_id))
+        entry = node.entry if node is not None else None
+        if entry is None or len(entry.token_ids) != 1 or len(entry.base_ids) != 1 or int(entry.base_ids[0]) == int(token_id):
+            return token_id, row
+        default = self.spec.default_modifier
+        entry_row = [int(v) for v in entry.modifier_rows[0]]
+        merged = list(entry_row)
+        for g, v in enumerate(row):
+            if v == default[g] or v == entry_row[g]:
+                continue
+            if entry_row[g] != default[g]:
+                return token_id, row
+            merged[g] = v
+        before = self._decode_with_modifiers_python([int(token_id)], [list(row)])
+        after = self._decode_with_modifiers_python([int(entry.base_ids[0])], [merged])
+        if before == after:
+            return int(entry.base_ids[0]), merged
+        return token_id, row
+
     def _find_longest_boundary_safe_match(
         self,
         raw_token_ids: list[int],
@@ -925,15 +971,20 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         token_has_space_prefix: list[bool],
         token_has_word_char: list[bool],
         space_prefix_prefix_sum: list[int],
+        token_starts_word: Optional[list[bool]] = None,
+        token_ends_word: Optional[list[bool]] = None,
     ) -> Optional[_SequenceEntry]:
         n_tokens = len(raw_token_ids)
         if start_idx >= n_tokens:
             return None
+        # word continuity by the characters at the boundary (`_boundary_char_is_word`; as runtime.rs)
+        starts_word = token_starts_word if token_starts_word is not None else token_has_word_char
+        ends_word = token_ends_word if token_ends_word is not None else token_has_word_char
         start_inside_word = bool(
             start_idx > 0
-            and token_has_word_char[start_idx]
+            and starts_word[start_idx]
             and (not token_has_space_prefix[start_idx])
-            and token_has_word_char[start_idx - 1]
+            and ends_word[start_idx - 1]
         )
         node = self.spec._root
         max_end = min(start_idx + self.spec._max_sequence_len, n_tokens)
@@ -956,9 +1007,9 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 continue
             if (
                 span_end < n_tokens
-                and token_has_word_char[end_idx]
+                and ends_word[end_idx]
                 and (not token_has_space_prefix[span_end])
-                and token_has_word_char[span_end]
+                and starts_word[span_end]
                 and (not allow_intra_word_cap_alias)
             ):
                 continue
@@ -1353,6 +1404,9 @@ class CompositionalTokenizer(EncodedSequenceMixin):
         base_surface = self.base_tokenizer.decode(list(entry.base_ids))
         if raw_surface == base_surface:
             return False
+        # the same letters in the same case is no mismatch: " NASA" and its base "NASA" differ only by the space
+        if [ch for ch in raw_surface if ch.isalpha()] == [ch for ch in base_surface if ch.isalpha()]:
+            return False
         raw_letters = "".join(ch.lower() for ch in raw_surface if ch.isalpha())
         base_letters = "".join(ch.lower() for ch in base_surface if ch.isalpha())
         if not raw_letters or raw_letters != base_letters:
@@ -1386,6 +1440,16 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                     token_has_word_char[inner_idx] = False
                     byte_component_end[inner_idx] = end_idx
             idx = max(end_idx, idx + 1)
+        token_starts_word = [
+            token_has_word_char[k] if (token_is_byte_fallback[k] or byte_component_end[k] > k + 1)
+            else self._boundary_char_is_word(raw_texts[k], True)
+            for k in range(len(raw_ids))
+        ]
+        token_ends_word = [
+            token_has_word_char[k] if (token_is_byte_fallback[k] or byte_component_end[k] > k + 1)
+            else self._boundary_char_is_word(raw_texts[k], False)
+            for k in range(len(raw_ids))
+        ]
         space_prefix_prefix_sum = [0] * (len(raw_ids) + 1)
         running_space = 0
         for idx, has_space in enumerate(token_has_space_prefix, start=1):
@@ -1590,6 +1654,8 @@ class CompositionalTokenizer(EncodedSequenceMixin):
                 token_has_space_prefix,
                 token_has_word_char,
                 space_prefix_prefix_sum,
+                token_starts_word,
+                token_ends_word,
             )
 
             if entry is not None:
@@ -1827,6 +1893,17 @@ class CompositionalTokenizer(EncodedSequenceMixin):
             i += 1
         if pending_groups or pending_token_records:
             _flush_pending_literal()
+        # every output token that is a variant of another base is emitted as that base (`_canonical_single`; as
+        # process.rs), following chains ("-J" = "-j" + capital, "-j" = "j" + "-")
+        for k in range(len(out_ids)):
+            token_id, row = int(out_ids[k]), list(out_mods[k])
+            for _ in range(4):
+                next_id, row = self._canonical_single(token_id, row)
+                done = next_id == token_id
+                token_id = next_id
+                if done:
+                    break
+            out_ids[k], out_mods[k] = token_id, row
         return out_ids, out_mods
 
     def _prepend_append_rows(

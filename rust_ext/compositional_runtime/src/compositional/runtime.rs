@@ -57,6 +57,64 @@ impl CompositionalTokenizer {
         self.default_modifier.clone()
     }
 
+    // Whether a word continues across a token boundary is decided by the characters at the boundary, not by
+    // whether a token has a word character anywhere: "-known" (in "well-known"), ".com" and "(foo" start a new word.
+    // A word character is an ASCII letter or digit, "_", or any non-ASCII non-whitespace character (the Rust and
+    // Python Unicode tables differ on combining marks such as vowel signs, so both runtimes use this rule). UTF-8
+    // byte pieces keep `has_word_char`.
+    fn boundary_char_is_word(&self, token_id: u32, first: bool) -> bool {
+        let meta = self.token_meta_ref(token_id);
+        if meta.is_byte_fallback {
+            return meta.has_word_char;
+        }
+        let text = meta.token_text.trim_start_matches([' ', '\u{120}', '\u{2581}']);
+        let ch = if first { text.chars().next() } else { text.chars().last() };
+        ch.map(|c| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn token_starts_with_word_char(&self, token_id: u32) -> bool {
+        self.boundary_char_is_word(token_id, true)
+    }
+
+    pub(super) fn token_ends_with_word_char(&self, token_id: u32) -> bool {
+        self.boundary_char_is_word(token_id, false)
+    }
+
+    // CoBPE modifiers belong on base tokens. An output token that is a surface variant of another base (its own
+    // one-token entry maps it to a different single base: " m" = "m" + space, ")," = ")" + ",") is emitted as that
+    // base, with the entry's row and the row built so far merged group by group. A conflict keeps the token, and so
+    // does any change to its decode (function-word markers such as " the" = "the" + det_the decode doubled).
+    pub(super) fn canonical_single(&self, token_id: u32, row: Vec<u16>) -> (u32, Vec<u16>) {
+        let Some(&child) = self.trie_nodes[0].children.get(&token_id) else {
+            return (token_id, row);
+        };
+        let Some(entry) = self.trie_nodes[child].value.as_ref() else {
+            return (token_id, row);
+        };
+        if entry.consumed_len != 1 || entry.base_ids.len() != 1 || entry.base_ids[0] == token_id {
+            return (token_id, row);
+        }
+        let entry_row = &entry.modifier_rows[0];
+        let mut merged = entry_row.clone();
+        for g in 0..row.len().min(merged.len()) {
+            if row[g] == self.default_modifier[g] || row[g] == entry_row[g] {
+                continue;
+            }
+            if entry_row[g] != self.default_modifier[g] {
+                return (token_id, row);
+            }
+            merged[g] = row[g];
+        }
+        let before = self.reconstruct_surface_impl(&[token_id], &[row.clone()]).ok();
+        let after = self.reconstruct_surface_impl(&entry.base_ids, &[merged.clone()]).ok();
+        if before.is_some() && before == after {
+            (entry.base_ids[0], merged)
+        } else {
+            (token_id, row)
+        }
+    }
+
     pub(super) fn token_meta_ref(&self, token_id: u32) -> &TokenMeta {
         self.token_meta
             .get(token_id as usize)
